@@ -1,0 +1,201 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Star Catcher — built from one prompt</title>
+<style>
+  html, body { margin: 0; padding: 0; background: #0b0620; overflow: hidden; }
+  canvas { display: block; }
+  #hud {
+    position: absolute; top: 0; left: 0; right: 0;
+    display: flex; justify-content: space-between; align-items: center;
+    padding: 28px 48px; pointer-events: none;
+    font-family: 'DejaVu Sans', sans-serif; color: #fff;
+  }
+  #score { font-size: 84px; font-weight: 900; color: #ffd23f; text-shadow: 0 0 24px rgba(255,210,63,.8); }
+  #score small { font-size: 30px; color: #fff; letter-spacing: 4px; display: block; }
+  #badge {
+    font-size: 30px; font-weight: 700; letter-spacing: 3px;
+    background: #ff2d78; padding: 14px 26px; border-radius: 999px;
+    box-shadow: 0 0 30px rgba(255,45,120,.7);
+  }
+  #title {
+    position: absolute; bottom: 26px; left: 0; right: 0; text-align: center;
+    font-family: 'DejaVu Sans', sans-serif; font-size: 34px; font-weight: 700;
+    letter-spacing: 6px; color: rgba(255,255,255,.85); pointer-events: none;
+  }
+</style>
+</head>
+<body>
+<canvas id="c" width="1920" height="1080"></canvas>
+<div id="hud">
+  <div id="score"><small>SCORE</small><span id="scoreNum">0</span></div>
+  <div id="badge">AUTO-PLAYING</div>
+</div>
+<div id="title">STAR CATCHER &middot; ONE PROMPT, ONE GAME</div>
+<script>
+// Star Catcher — a tiny browser game built from one prompt:
+// "Make me a tiny game: catch the falling stars"
+// Deterministic: fixed timestep + seeded RNG, so game state is a pure
+// function of elapsed time t. ?t=<seconds> renders exactly that moment
+// (used to film the game running). Without ?t=, it plays live in real time.
+const params = new URLSearchParams(location.search);
+const FIXED_T = params.has('t') ? parseFloat(params.get('t')) : null;
+
+const W = 1920, H = 1080;
+const cv = document.getElementById('c');
+const ctx = cv.getContext('2d');
+
+// Seeded RNG (mulberry32) — same stars, same order, every run.
+function mulberry32(a) {
+  return function () {
+    a |= 0; a = (a + 0x6D2B79F5) | 0;
+    let t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+const rng = mulberry32(20261201);
+
+const PADDLE_W = 340, PADDLE_H = 34, PADDLE_Y = H - 130;
+const FALL_SPEED = 430;      // px per second
+const SPAWN_EVERY = 0.62;    // seconds between stars
+const PADDLE_SPEED = 980;    // px per second (autoplay)
+
+const state = {
+  t: 0, score: 0, caught: 0, missed: 0,
+  paddleX: W / 2 - PADDLE_W / 2,
+  stars: [],          // {x, y, r, rot, spin, hue}
+  nextSpawn: 0.3,
+  pops: [],           // catch bursts {x, y, age}
+  trail: [],          // paddle motion trail
+};
+
+function spawnStar() {
+  state.stars.push({
+    x: 120 + rng() * (W - 240),
+    y: -40,
+    r: 34 + rng() * 14,
+    rot: rng() * Math.PI,
+    spin: (rng() - 0.5) * 2.4,
+    hue: rng() < 0.75 ? 48 : 320, // mostly gold, sometimes pink
+  });
+}
+
+function step(dt) {
+  state.t += dt;
+  while (state.nextSpawn <= state.t) { spawnStar(); state.nextSpawn += SPAWN_EVERY; }
+  // Autoplay: chase the lowest star.
+  let target = null;
+  for (const s of state.stars) if (!target || s.y > target.y) target = s;
+  if (target) {
+    const want = target.x - PADDLE_W / 2;
+    const dx = want - state.paddleX;
+    const move = Math.max(-PADDLE_SPEED * dt, Math.min(PADDLE_SPEED * dt, dx));
+    state.paddleX += move;
+  }
+  state.paddleX = Math.max(20, Math.min(W - PADDLE_W - 20, state.paddleX));
+  state.trail.push(state.paddleX + PADDLE_W / 2);
+  if (state.trail.length > 14) state.trail.shift();
+  for (const s of state.stars) { s.y += FALL_SPEED * dt; s.rot += s.spin * dt; }
+  // Catch / miss.
+  state.stars = state.stars.filter((s) => {
+    const inPaddle = s.y + s.r >= PADDLE_Y && s.y <= PADDLE_Y + PADDLE_H &&
+      s.x >= state.paddleX - 10 && s.x <= state.paddleX + PADDLE_W + 10;
+    if (inPaddle) {
+      state.score += 1; state.caught += 1;
+      state.pops.push({ x: s.x, y: PADDLE_Y, age: 0 });
+      return false;
+    }
+    if (s.y - s.r > H) { state.missed += 1; return false; }
+    return true;
+  });
+  for (const p of state.pops) p.age += dt;
+  state.pops = state.pops.filter((p) => p.age < 0.45);
+}
+
+function drawStar(x, y, r, rot, hue) {
+  ctx.save();
+  ctx.translate(x, y); ctx.rotate(rot);
+  ctx.beginPath();
+  for (let i = 0; i < 10; i++) {
+    const ang = (i * Math.PI) / 5 - Math.PI / 2;
+    const rad = i % 2 === 0 ? r : r * 0.45;
+    ctx[i === 0 ? 'moveTo' : 'lineTo'](Math.cos(ang) * rad, Math.sin(ang) * rad);
+  }
+  ctx.closePath();
+  ctx.fillStyle = `hsl(${hue} 100% 62%)`;
+  ctx.shadowColor = `hsl(${hue} 100% 60%)`;
+  ctx.shadowBlur = 26;
+  ctx.fill();
+  ctx.restore();
+}
+
+function render() {
+  // Background: deep violet gradient + faint background stars.
+  const g = ctx.createLinearGradient(0, 0, 0, H);
+  g.addColorStop(0, '#160b3d'); g.addColorStop(0.6, '#0b0620'); g.addColorStop(1, '#1d0533');
+  ctx.fillStyle = g; ctx.fillRect(0, 0, W, H);
+  const bg = mulberry32(7);
+  ctx.fillStyle = 'rgba(255,255,255,.5)';
+  for (let i = 0; i < 90; i++) {
+    const bx = bg() * W, by = bg() * H, br = 1 + bg() * 2.4;
+    ctx.globalAlpha = 0.25 + bg() * 0.5;
+    ctx.beginPath(); ctx.arc(bx, by, br, 0, 7); ctx.fill();
+  }
+  ctx.globalAlpha = 1;
+  // Paddle trail.
+  state.trail.forEach((tx, i) => {
+    ctx.fillStyle = `rgba(255,45,120,${0.05 + (i / state.trail.length) * 0.16})`;
+    ctx.fillRect(tx - PADDLE_W / 2, PADDLE_Y + 4, PADDLE_W, PADDLE_H - 8);
+  });
+  // Paddle.
+  const pg = ctx.createLinearGradient(state.paddleX, 0, state.paddleX + PADDLE_W, 0);
+  pg.addColorStop(0, '#ff2d78'); pg.addColorStop(0.5, '#ff7ab8'); pg.addColorStop(1, '#ff2d78');
+  ctx.fillStyle = pg;
+  ctx.shadowColor = '#ff2d78'; ctx.shadowBlur = 34;
+  ctx.beginPath();
+  ctx.roundRect(state.paddleX, PADDLE_Y, PADDLE_W, PADDLE_H, 17);
+  ctx.fill();
+  ctx.shadowBlur = 0;
+  // Stars.
+  for (const s of state.stars) drawStar(s.x, s.y, s.r, s.rot, s.hue);
+  // Catch bursts.
+  for (const p of state.pops) {
+    const a = 1 - p.age / 0.45;
+    ctx.strokeStyle = `rgba(255,210,63,${a})`;
+    ctx.lineWidth = 6;
+    ctx.beginPath(); ctx.arc(p.x, p.y, 20 + (1 - a) * 70, 0, 7); ctx.stroke();
+    ctx.fillStyle = `rgba(255,255,255,${a})`;
+    ctx.font = '900 44px "DejaVu Sans", sans-serif';
+    ctx.textAlign = 'center';
+    ctx.fillText('+1', p.x, p.y - 30 - (1 - a) * 40);
+  }
+  document.getElementById('scoreNum').textContent = state.score;
+}
+
+if (FIXED_T !== null) {
+  // Film mode: simulate exactly FIXED_T seconds, render once, stop.
+  const DT = 1 / 60;
+  let sim = 0;
+  while (sim < FIXED_T) { step(Math.min(DT, FIXED_T - sim)); sim += DT; }
+  render();
+} else {
+  // Live mode: real-time play (arrow keys / mouse also move the paddle).
+  let last = performance.now();
+  let mouseX = null;
+  addEventListener('mousemove', (e) => { mouseX = e.clientX * (W / innerWidth); });
+  addEventListener('keydown', (e) => {
+    if (e.key === 'ArrowLeft') state.paddleX -= 60;
+    if (e.key === 'ArrowRight') state.paddleX += 60;
+  });
+  (function loop(now) {
+    const dt = Math.min(0.05, (now - last) / 1000); last = now;
+    if (mouseX !== null) state.paddleX += (mouseX - PADDLE_W / 2 - state.paddleX) * 0.35;
+    step(dt); render();
+    requestAnimationFrame(loop);
+  })(last);
+}
+</script>
+</body>
+</html>
